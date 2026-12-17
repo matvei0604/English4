@@ -674,40 +674,85 @@ function addLW(){
 const MODELS={quick:'claude-haiku-5-5',default:'claude-sonnet-5-5'};
 const getKey=()=>{try{return localStorage.getItem('lexi_key')||''}catch(e){return ''}};
 function apiSample(){
-  const call=async body=>{
-    const k=getKey();if(!k)throw new Error('Добавьте ключ API в Настройках');
-    const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':k,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify(body)});
-    const j=await r.json();if(!r.ok)throw new Error((j.error&&j.error.message)||('Ошибка '+r.status));return j;
+  const PROXY_URL = "https://deepseekpoxy.matveipavlovich0604.workers.dev";
+  const MODELS = { quick:"deepseek-v4-flash", default:"deepseek-v4-flash" };
+
+  const call = async body => {
+    const r = await fetch(PROXY_URL, {
+      method:"POST",
+      headers:{ "content-type":"application/json" },
+      body: JSON.stringify(body)
+    });
+    const j = await r.json();
+    if(!r.ok) throw new Error((j.error && (j.error.message || j.error)) || ("Ошибка " + r.status));
+    return j;
   };
-  const txt=j=>(j.content||[]).filter(x=>x.type==='text').map(x=>x.text).join('');
-  const s=async(input,o={})=>{
-    const msgs=(typeof input==='string'?[{role:'user',content:input}]:input).map(m=>({role:m.role,content:m.content}));
-    if(o.images&&o.images.length){
-      const im=await Promise.all([...o.images].map(f=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res({type:'image',source:{type:'base64',media_type:f.type||'image/jpeg',data:String(r.result).split(',')[1]}});r.onerror=rej;r.readAsDataURL(f)})));
-      const l=msgs[msgs.length-1];l.content=im.concat([{type:'text',text:l.content}]);
+
+  const txt = j => (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "";
+
+  const s = async (input, o={}) => {
+    const msgs = (typeof input === "string" ? [{role:"user",content:input}] : input).map(m => ({role:m.role,content:m.content}));
+
+    if(o.images && o.images.length){
+      const im = await Promise.all([...o.images].map(f => new Promise((res,rej)=>{
+        const r = new FileReader();
+        r.onload = () => res({ type:"image_url", image_url:{ url:String(r.result) } });
+        r.onerror = rej;
+        r.readAsDataURL(f);
+      })));
+      const l = msgs[msgs.length-1];
+      if(typeof l.content === "string") l.content = [{type:"text",text:l.content}].concat(im);
+      else l.content = l.content.concat(im);
     }
-    const tools=(o.tools||[]).map(t=>({name:t.name,description:t.description,input_schema:t.inputSchema||{type:'object',properties:{}}}));
-    let text='';
-    for(let i=0;i<10;i++){
-      const body={model:MODELS[o.modelTier]||MODELS.default,max_tokens:4000,messages:msgs};if(tools.length)body.tools=tools;
-      const j=await call(body);text=txt(j);
-      if(j.stop_reason!=='tool_use')break;
-      msgs.push({role:'assistant',content:j.content});const res=[];
-      for(const b of j.content.filter(x=>x.type==='tool_use')){
-        const t=o.tools.find(x=>x.name===b.name);let out,err=false;
-        try{out=await t.execute(b.input||{})}catch(e){out=String(e.message||e);err=true}
-        res.push({type:'tool_result',tool_use_id:b.id,content:typeof out==='string'?out:JSON.stringify(out),is_error:err});
+
+    const tools = (o.tools || []).map(t => ({
+      type:"function",
+      function:{ name:t.name, description:t.description, parameters:t.inputSchema || {type:"object",properties:{}} }
+    }));
+
+    let text = "";
+    for(let i=0; i<10; i++){
+      const body = { model: MODELS[o.modelTier] || MODELS.default, messages: msgs };
+      if(tools.length) body.tools = tools;
+      const j = await call(body);
+      const m = j.choices && j.choices[0] && j.choices[0].message;
+      text = (m && m.content) || "";
+
+      if(!m || !m.tool_calls || !m.tool_calls.length) break;
+
+      msgs.push(m);
+      const results = [];
+      for(const tc of m.tool_calls){
+        const t = o.tools.find(x => x.name === tc.function.name);
+        let out, err = false;
+        try { out = await t.execute(JSON.parse(tc.function.arguments || "{}")); }
+        catch(e){ out = String(e.message || e); err = true; }
+        results.push({
+          role:"tool",
+          tool_call_id: tc.id,
+          content: typeof out === "string" ? out : JSON.stringify(out)
+        });
       }
-      msgs.push({role:'user',content:res});
+      msgs.push(...results);
     }
-    if(o.onText)o.onText({text});return {text};
+
+    if(o.onText) o.onText({text});
+    return {text};
   };
-  s.json=async(p,o={})=>{
-    const j=await call({model:MODELS[o.modelTier]||MODELS.default,max_tokens:4000,messages:[{role:'user',content:p+'\n\nОтветь только валидным JSON без пояснений и без markdown.'}]});
-    const t=txt(j).replace(/```json|```/g,'').trim(),m=t.match(/[\[{][\s\S]*[\]}]/);return JSON.parse(m?m[0]:t);
+
+  s.json = async (p, o={}) => {
+    const j = await call({
+      model: MODELS[o.modelTier] || MODELS.default,
+      messages:[{role:"user", content:p + "\n\nОтветь только валидным JSON без пояснений и без markdown."}]
+    });
+    const t = txt(j).replace(/```json|```/g,"").trim();
+    const m = t.match(/[\[{][\s\S]*[\]}]/);
+    return JSON.parse(m ? m[0] : t);
   };
-  s.limits=async()=>({images:true});
+
+  s.limits = async () => ({ images:true });
   return s;
+}
 }
 function exportData(){
   const b=new Blob([JSON.stringify({v:1,S})],{type:'application/json'}),a=document.createElement('a');
